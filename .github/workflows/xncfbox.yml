@@ -1,0 +1,86 @@
+name: Refresh xncfbox-residential
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - refresh.py
+      - publish_manifest.py
+      - worker/**
+      - tests/test_xncfbox.mjs
+      - tests/test_xncfbox_refresh.py
+      - tests/test_residential.py
+      - .github/workflows/xncfbox.yml
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xncfbox-residential-refresh
+  cancel-in-progress: false
+
+jobs:
+  health:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Test xncfbox-residential request handling
+        run: node tests/test_xncfbox.mjs
+
+      - name: Test refresh tool
+        run: python3 tests/test_xncfbox_refresh.py
+
+      - name: Test residential classifier
+        run: python3 tests/test_residential.py
+
+      - name: Check production from GitHub network
+        env:
+          WORKER_URL: ${{ secrets.XNCFBOX_WORKER_URL || vars.XNCFBOX_WORKER_URL }}
+        run: |
+          if [ -z "$WORKER_URL" ]; then echo "WORKER_URL not configured, skipping production check"; exit 0; fi
+          curl --silent --show-error --fail-with-body --max-time 30 "${WORKER_URL%/}/health" -o health.json
+          cat health.json
+          python3 -c 'import json; d=json.load(open("health.json")); assert d.get("service")=="xncfbox" and d.get("residential_only") is True and d.get("configured") is True, "Worker is not configured"'
+
+  refresh:
+    needs: health
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Run residential-only xncfbox verification
+        env:
+          WORKER_URL: ${{ secrets.XNCFBOX_WORKER_URL || vars.XNCFBOX_WORKER_URL }}
+          CHECKER_TOKEN: ${{ secrets.XNCFBOX_CHECKER_TOKEN }}
+          CF_MANIFEST_PATH: data/xncfbox/cf_manifest.json
+          XNCFBOX_RESIDENTIAL_MODE: strict
+          XNCFBOX_CANDIDATE_LIMIT: "50"
+          XNCFBOX_MAX_NODES: "3"
+        run: python3 refresh.py
+
+      - name: Publish residential-only manifest
+        if: success()
+        env:
+          CF_MANIFEST_PATH: data/xncfbox/cf_manifest.json
+          WORKER_URL: ${{ secrets.XNCFBOX_WORKER_URL || vars.XNCFBOX_WORKER_URL }}
+          ADMIN_TOKEN: ${{ secrets.XNCFBOX_ADMIN_TOKEN }}
+        run: python3 publish_manifest.py
+
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xncfbox-residential-refresh-report
+          retention-days: 3
+          path: |
+            data/xncfbox/cf_manifest.json
